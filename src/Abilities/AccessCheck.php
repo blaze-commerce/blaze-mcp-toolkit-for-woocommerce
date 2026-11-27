@@ -41,17 +41,12 @@ final class AccessCheck extends AbstractAbility {
 	}
 
 	/**
-	 * Input schema: none.
+	 * Input schema: none (AbstractAbility::empty_input_schema()).
 	 *
 	 * @return array<string, mixed>
 	 */
 	protected static function input_schema(): array {
-		return array(
-			'type'                 => 'object',
-			'properties'           => new \stdClass(),
-			'additionalProperties' => false,
-			'default'              => new \stdClass(),
-		);
+		return self::empty_input_schema();
 	}
 
 	/**

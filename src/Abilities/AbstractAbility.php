@@ -64,6 +64,28 @@ abstract class AbstractAbility {
 	abstract protected static function input_schema(): array;
 
 	/**
+	 * Input schema for abilities that take no input: an object with no keys allowed, and an empty
+	 * default so a call with no arguments passes validation.
+	 *
+	 * There is deliberately no `properties` key. Core's REST schema validator and sanitiser read
+	 * `properties` as a PHP array for every key in the input, so an object there (the
+	 * `new \stdClass()` that would serialise as `{}`) is a fatal error as soon as the input has a
+	 * key, before the ability's permission check runs. Without `properties`, an unknown key is
+	 * rejected by `additionalProperties: false` (ability_invalid_input, REST 400). `properties` is
+	 * optional in JSON Schema, and MCP Adapter and Easy MCP AI both add `properties: {}` to the
+	 * tool schema they publish, so MCP clients see the same tool schema as before.
+	 *
+	 * @return array<string, mixed>
+	 */
+	protected static function empty_input_schema(): array {
+		return array(
+			'type'                 => 'object',
+			'additionalProperties' => false,
+			'default'              => new \stdClass(),
+		);
+	}
+
+	/**
 	 * JSON Schema for output.
 	 *
 	 * @return array<string, mixed>
