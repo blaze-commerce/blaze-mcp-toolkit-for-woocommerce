@@ -310,6 +310,9 @@ fi
 host_bash=/bin/bash
 [ -x "$host_bash" ] || host_bash=$BASH
 if "$host_bash" tests/Integration/frontend-curl.sh; then :; else fail=1; fi
+# Anonymous REST probe of every ability's run endpoint with an unknown input key (no 5xx, no PHP
+# fatal; the no-input abilities answer 400).
+if "$host_bash" tests/Integration/rest-probe-curl.sh; then :; else fail=1; fi
 # The matrix's own host scripts and in-container helpers parse (1.2.1 item 5): the matrix is the
 # only place they run, so a syntax error must fail here first. http-suite.sh re-runs itself under
 # bash 4+, the others must parse under the host bash (3.2 on macOS).
