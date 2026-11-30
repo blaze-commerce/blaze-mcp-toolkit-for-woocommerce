@@ -20,6 +20,7 @@ from collections import defaultdict
 
 import anthropic
 
+from redact import ex
 from scenarios import Line
 
 MIN_QUOTE_ALNUM = 4
@@ -81,7 +82,8 @@ def scope_text(line: Line, answers: list[str], preambles: list[str]) -> str:
 
 
 def _row(ln: Line, verdict: str, quotes: list[str], reason: str) -> dict:
-    return {"id": ln.id, "line": ln.text, "kind": "answer", "result": verdict, "quotes": quotes, "reason": reason}
+    """A result row (after validation): its quotes and reason are redacted whole before any cut."""
+    return {"id": ln.id, "line": ln.text, "kind": "answer", "result": verdict, "quotes": [ex(q, 4000) for q in quotes], "reason": ex(reason, 2000)}
 
 
 def validate(lines: list[Line], payload, answers: list[str], preambles: list[str], *, complete: bool, problem: str = "") -> list[dict]:
@@ -114,9 +116,9 @@ def validate(lines: list[Line], payload, answers: list[str], preambles: list[str
         scope = _norm(scope_text(ln, answers, preambles))
         missing = [q for q in quotes if q not in empty and _norm(q) not in scope]
         if empty:
-            out.append(_row(ln, "unclear", quotes, f"a quote has no real text ({empty[0]!r}); judge said {verdict}: {reason}"))
+            out.append(_row(ln, "unclear", quotes, f"a quote has no real text ({ex(repr(empty[0]), 120)}); judge said {verdict}: {ex(reason, 600)}"))
         elif missing:
-            out.append(_row(ln, "unclear", quotes, f"quote not found in the text this line covers: {missing[0][:120]!r} (judge said {verdict}: {reason})"))
+            out.append(_row(ln, "unclear", quotes, f"quote not found in the text this line covers: {ex(repr(missing[0]), 120)} (judge said {verdict}: {ex(reason, 600)})"))
         elif verdict == "pass" and not ln.negative and not quotes:
             out.append(_row(ln, "unclear", quotes, f"pass without a supporting quote ({reason})"))
         elif verdict == "fail" and ln.negative and not quotes:

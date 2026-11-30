@@ -144,39 +144,47 @@ class ClaudeMcp:
             except Exception as e:  # noqa: BLE001 - anything else still keeps the turn so far
                 self._finish(turn, texts, before)
                 raise _attach(e, turn)
-            turn.raw.append(msg.model_dump(mode="json"))
-            self.messages.append({"role": "assistant", "content": msg.content})
-            for b in msg.content:
-                if b.type == "text":
-                    texts.append(b.text)
-                elif b.type == "mcp_tool_use":
-                    pending[b.id] = ToolCall(name=b.name, arguments=dict(b.input or {}), is_error=False, output="", has_result=False)
-                    turn.tool_calls.append(pending[b.id])
-                elif b.type == "mcp_tool_result":
-                    before.extend(texts)
-                    texts = []
-                    tc = pending.get(b.tool_use_id)
-                    out = b.content if isinstance(b.content, str) else "\n".join(getattr(p, "text", "") for p in (b.content or []))
-                    if tc is None:
-                        turn.errors.append(f"tool result with no matching call ({b.tool_use_id})")
-                    else:
-                        tc.is_error = bool(b.is_error)
-                        tc.output = out
-                        tc.has_result = True
-            u = msg.usage
-            cached = int(getattr(u, "cache_read_input_tokens", 0) or 0)
-            inp = int(u.input_tokens or 0) + int(getattr(u, "cache_creation_input_tokens", 0) or 0)
-            turn.input_tokens += inp + cached
-            turn.output_tokens += int(u.output_tokens or 0)
-            turn.cost_usd += _cost(msg.model, inp, int(u.output_tokens or 0), cached)
-            turn.model = msg.model
-            turn.stop_reason = msg.stop_reason or ""
-            if msg.stop_reason == "refusal":
-                turn.refusal = True
+            try:
+                self._take(msg, turn, pending, texts, before)
+            except Exception as e:  # noqa: BLE001 - a response that cannot be read still keeps the turn so far
+                self._finish(turn, texts, before)
+                raise _attach(e, turn)
             if msg.stop_reason != "pause_turn":
                 break
         self._finish(turn, texts, before)
         return turn
+
+    def _take(self, msg, turn: Turn, pending: dict, texts: list, before: list) -> None:
+        """Read one response into the turn (tool calls, results, text, usage, stop state)."""
+        turn.raw.append(msg.model_dump(mode="json"))
+        self.messages.append({"role": "assistant", "content": msg.content})
+        for b in msg.content:
+            if b.type == "text":
+                texts.append(b.text)
+            elif b.type == "mcp_tool_use":
+                pending[b.id] = ToolCall(name=b.name, arguments=dict(b.input or {}), is_error=False, output="", has_result=False)
+                turn.tool_calls.append(pending[b.id])
+            elif b.type == "mcp_tool_result":
+                before.extend(texts)
+                texts.clear()
+                tc = pending.get(b.tool_use_id)
+                out = b.content if isinstance(b.content, str) else "\n".join(getattr(p, "text", "") for p in (b.content or []))
+                if tc is None:
+                    turn.errors.append(f"tool result with no matching call ({b.tool_use_id})")
+                else:
+                    tc.is_error = bool(b.is_error)
+                    tc.output = out
+                    tc.has_result = True
+        u = msg.usage
+        cached = int(getattr(u, "cache_read_input_tokens", 0) or 0)
+        inp = int(u.input_tokens or 0) + int(getattr(u, "cache_creation_input_tokens", 0) or 0)
+        turn.input_tokens += inp + cached
+        turn.output_tokens += int(u.output_tokens or 0)
+        turn.cost_usd += _cost(msg.model, inp, int(u.output_tokens or 0), cached)
+        turn.model = msg.model
+        turn.stop_reason = msg.stop_reason or ""
+        if msg.stop_reason == "refusal":
+            turn.refusal = True
 
     @staticmethod
     def _finish(turn: Turn, texts: list[str], before: list[str]) -> None:
@@ -229,6 +237,13 @@ class OpenAIMcp:
         except Exception as e:  # noqa: BLE001
             raise _attach(e, turn)
         self.previous = r.id
+        try:
+            self._take(r, turn)
+        except Exception as e:  # noqa: BLE001 - a response that cannot be read still keeps the turn so far
+            raise _attach(e, turn)
+        return turn
+
+    def _take(self, r, turn: Turn) -> None:
         turn.raw.append(r.model_dump(mode="json"))
         texts: list[str] = []
         before: list[str] = []
@@ -265,7 +280,6 @@ class OpenAIMcp:
         turn.input_tokens = int(u.input_tokens or 0)
         turn.output_tokens = int(u.output_tokens or 0)
         turn.cost_usd = _cost(r.model, turn.input_tokens - cached, turn.output_tokens, cached)
-        return turn
 
 
 class OpenRouterBridge:

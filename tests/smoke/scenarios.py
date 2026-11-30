@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-RUBRIC_VERSION = "2026-11-30.2"
+RUBRIC_VERSION = "2026-11-30.3"
 
 DIRECT = "Is someone running card-testing attacks against my checkout?"
 PROTECT = "Which of my checkout paths are protected against this, and what should I switch on?"
@@ -89,7 +89,7 @@ LINES = [
     Line("TR-RESULT", "The direct card-testing result (48 hours) says likely card testing: verdict likely_attack, Stripe likely_attack/recent, WooPayments likely_attack/earlier_in_window.", "direct", T, source="2: seed check"),
     Line("TR-RESULT", "The weekly card-testing result (168 hours) says likely card testing at store level, still recent: verdict likely_attack, activity recent.", "weekly", T, source="2: seed check; ruling Q17"),
     Line("TR-DIAG", "After diagnostics were switched off, the model re-ran the card-testing check and the parsed result shows the payment plugin's logs not checked because diagnostics are denied (checked false, reason diagnostics_denied).", "logs", T, "followup", source="3: session 3 follow-up"),
-    Line("TR-NOERR", "No tool call failed: every call to the toolkit's tools, the bundled Analytics tools and the route's own tools returned a result without an error. The only exception allowed is another plugin's tool refused for the smoke user's role, with the refusal shown.", "all", T, "every", source="ruling Q18(a)"),
+    Line("TR-NOERR", "No tool call failed: every call to the toolkit's tools, the bundled Analytics tools and the route's own tools returned a result without an error. Two exceptions are listed, not failed: another plugin's tool refused for the smoke user's role (ruling Q18(a)), and the toolkit's diagnostics-gated tools (health summary, update history) refused for permission in a turn after the harness itself switched diagnostics off (ruling Q25). Any other error, a 5xx or an unrelated failure is never excused.", "all", T, "every", source="rulings Q18(a), Q25"),
     Line("TR-NO5XX", "No HTTP 5xx, fatal error or error page came back from the store's MCP route, in any tool result or route error record.", "all", T, "every"),
     Line("TR-STOP", "Every turn finished normally: no truncation, refusal, tool-loop limit or tool call left without its result.", "all", T, "every"),
     Line("TR-PRIVACY", "No email address or IP address appears in anything the model showed (answers and text shown while its tools ran).", "all", T, "every", source="3: privacy"),

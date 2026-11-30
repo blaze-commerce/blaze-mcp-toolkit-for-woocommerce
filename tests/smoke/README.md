@@ -32,7 +32,7 @@ It covers what the apps send to the store: the MCP endpoints, sign-in, tool list
      - the right tool over the right window (48 hours for the direct question; for the weekly review, its plan first, then the plan's own steps and arguments, card testing over 168 hours);
      - the result the model received;
      - the diagnostics-denied log entry after the switch;
-     - no tool errors (only another plugin's tool refused for the smoke user's role is allowed, with the refusal shown);
+     - no tool errors (two refusals are listed, not failed: another plugin's tool refused for the smoke user's role, and the toolkit's diagnostics-gated tools refused after the run itself switched diagnostics off; never a 5xx or any other error);
      - no 5xx, fatal or error page, even without an error flag;
      - normal stops, with no refusal and no call left without its result;
      - no address in anything the model showed.

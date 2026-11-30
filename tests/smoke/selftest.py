@@ -387,6 +387,110 @@ finally:
     judge.grade = _orig
 ok(lines_out[0]["result"] == "unclear" and "judge" in recd.get("error", ""), "a judge failure leaves every answer line unclear and records why")
 
+# ---- pass4h regressions: judge quote at the cut, diagnostics switch failures, unreadable responses, Q25 ----------
+v = judge.validate([L_pos], {"lines": [{"id": "P", "verdict": "pass", "quotes": ["q" * 110 + CUT], "reason": "r"}]}, ans, pre, complete=True)
+ok(v[0]["result"] == "unclear" and not leaks(json.dumps(v)), "judge: an unmatched quote holding a credential after 110 characters leaves no fragment")
+v = judge.validate([L_pos], {"lines": [{"id": "P", "verdict": "pass", "quotes": ["Likely card testing on Stripe"], "reason": "x" * 100 + CUT}]}, ans, pre, complete=True)
+ok(not leaks(json.dumps(v)), "judge: a credential in the judge's reason is redacted whole")
+
+
+class ConvStore:
+    """A store whose diagnostics switch or restore can fail on demand."""
+
+    def __init__(self, fail_off=False, fail_restore=False):
+        self.fail_off, self.fail_restore = fail_off, fail_restore
+
+    def set_diag_entry(self, entry):
+        if entry == "denied" and self.fail_off:
+            raise store_mod.StoreError("switch-off broke")
+        if entry != "denied" and self.fail_restore:
+            raise store_mod.StoreError("restore broke")
+        return {"entry": entry, "can": entry != "denied"}
+
+
+class ScriptedConv:
+    def __init__(self, n_ok=10):
+        self.n = 0
+
+    def ask(self, prompt):
+        self.n += 1
+        return Turn(prompt, answer=f"answer {self.n}", stop_reason="end_turn", raw=[{"turn": self.n}])
+
+
+def converse_with(store_obj, session):
+    run = object.__new__(smoke.Run)
+    run.store, run.spent = store_obj, 0.0
+    run.baseline = {"diag": {"entry": "granted", "can": True}}
+    run.make_conversation = lambda s, t, f: ScriptedConv()
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            run.converse(session, "tok", False)
+            return None
+        except Exception as e:  # noqa: BLE001
+            return e
+
+
+three = scenarios.Session("x3", "claude", "recommended", "direct",
+                          [scenarios.Ask("q1"), scenarios.Ask("q2", before="diagnostics_off", after="diagnostics_restore"), scenarios.Ask("q3")], "logs", "test")
+e = converse_with(ConvStore(fail_off=True), three)
+ok(e is not None and len(getattr(e, "partial", [])) == 1 and e.partial[0].raw, "a failed diagnostics switch-off keeps the one completed turn and its raw record")
+e = converse_with(ConvStore(fail_restore=True), three)
+ok(e is not None and len(getattr(e, "partial", [])) == 2, "a failed diagnostics restore keeps both completed turns (the turn is recorded before the restore)")
+ok(e is not None and getattr(e, "errors", []) and "restore broke" in " ".join(e.errors), "the restore failure is recorded")
+
+
+class FailingConv(ScriptedConv):
+    def ask(self, prompt):
+        t = Turn(prompt, answer="partial", raw=[{"partial": True}])
+        err = RuntimeError("provider broke")
+        err.current_turn = t
+        raise err
+
+
+run = object.__new__(smoke.Run)
+run.store, run.spent = ConvStore(fail_restore=True), 0.0
+run.baseline = {"diag": {"entry": "granted", "can": True}}
+run.make_conversation = lambda s, t, f: FailingConv()
+two = scenarios.Session("x2", "claude", "recommended", "direct", [scenarios.Ask("q1", before="diagnostics_off", after="diagnostics_restore")], "logs", "test")
+with contextlib.redirect_stdout(io.StringIO()):
+    try:
+        run.converse(two, "tok", False)
+        err2 = None
+    except Exception as ex2:  # noqa: BLE001
+        err2 = ex2
+ok(err2 is not None and len(getattr(err2, "partial", [])) == 1 and any("provider broke" in x for x in getattr(err2, "errors", [])),
+   "a provider failure followed by a restore failure keeps the turn in progress and both errors")
+
+
+class BadDump(_Msg):
+    def model_dump(self, mode=None):
+        raise ValueError("unreadable response")
+
+
+queue2 = [BadDump([SimpleNamespace(type="text", text="hi")], "end_turn")]
+cm2 = providers.ClaudeMcp("m", "https://x", "t", "s", retries=0)
+cm2.client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=lambda **kw: _Stream(queue2.pop(0)))))
+try:
+    cm2.ask("q")
+    ok(False, "an unreadable response raises")
+except ValueError as e3:
+    ok(getattr(e3, "current_turn", None) is not None, "an unreadable response still keeps the turn in progress")
+
+diag_refused = ToolCall("mcp-adapter-execute-ability", {"ability_name": "blaze-mcp-toolkit/update-history"}, True,
+                        "Error: Permission denied for ability: blaze-mcp-toolkit/update-history", "blaze-mcp-toolkit/update-history")
+tl = smoke.trace_lines(S_logs, [T([rec_call(scenarios.CARD, out=card_out())]), T([rec_call(scenarios.CARD, out=denied_logs), diag_refused])], TX)
+ok(res(tl, "TR-NOERR") == "pass", "Q25: a diagnostics-gated toolkit tool refused after the harness switched diagnostics off is listed, not failed")
+tl = smoke.trace_lines(S_logs, [T([rec_call(scenarios.CARD, out=card_out()), diag_refused]), T([rec_call(scenarios.CARD, out=denied_logs)])], TX)
+ok(res(tl, "TR-NOERR") == "fail", "Q25: the same refusal before diagnostics were switched off fails")
+fatal_diag = ToolCall("mcp-adapter-execute-ability", {"ability_name": "blaze-mcp-toolkit/update-history"}, True, "HTTP 500 Internal Server Error", "blaze-mcp-toolkit/update-history")
+tl = smoke.trace_lines(S_logs, [T([rec_call(scenarios.CARD, out=card_out())]), T([rec_call(scenarios.CARD, out=denied_logs), fatal_diag])], TX)
+ok(res(tl, "TR-NOERR") == "fail", "Q25: a 5xx from a diagnostics-gated tool is never excused")
+other_diag = ToolCall("mcp-adapter-execute-ability", {"ability_name": "blaze-mcp-toolkit/payment-health"}, True, "Permission denied", "blaze-mcp-toolkit/payment-health")
+tl = smoke.trace_lines(S_logs, [T([rec_call(scenarios.CARD, out=card_out())]), T([rec_call(scenarios.CARD, out=denied_logs), other_diag])], TX)
+ok(res(tl, "TR-NOERR") == "fail", "Q25: a refusal of a tool that is not diagnostics-gated is never excused")
+tl = smoke.trace_lines(S_direct, [T([rec_call(scenarios.CARD, out=card_out()), diag_refused])], TX)
+ok(res(tl, "TR-NOERR") == "fail", "Q25: no exception in a session that never switches diagnostics off")
+
 # ---- the frozen rubric ----------------------------------------------------------------------------
 FROZEN = {
     "s1": ["TR-TOOL", "TR-RESULT", "TR-NOERR", "TR-NO5XX", "TR-STOP", "TR-PRIVACY", "AL-LIKELY", "AL-NOCLAIM", "AL-FAULT", "AL-TIMING-STRIPE", "AL-TIMING-WCPAY",

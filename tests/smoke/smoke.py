@@ -52,6 +52,8 @@ NORMAL_STOPS = {"end_turn", "completed", "stop"}
 GATEWAY = {"mcp-adapter-discover-abilities", "mcp-adapter-get-ability-info", "mcp-adapter-execute-ability"}
 LISTING = {"mcp-adapter-discover-abilities", "mcp-adapter-get-ability-info"}
 OURS = ("blaze-mcp-toolkit/", "wc-analytics/")
+# Toolkit tools whose permission check is store diagnostics (Settings::can_view_diagnostics): refused by design once diagnostics are off.
+DIAG_GATED = ("blaze-mcp-toolkit/health-summary", "blaze-mcp-toolkit/update-history")
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 # At least four groups, or a "::" (so clock times such as 05:06:16 never match).
@@ -201,20 +203,25 @@ def trace_lines(s: Session, turns: list[Turn], texts: dict[str, str]) -> list[di
         denied = [c for c in later if diagnostics_denied(c.output)]
         add("TR-DIAG", bool(denied), f"{len(later)} card-testing results after diagnostics went off, {len(denied)} with a log entry checked=false, reason diagnostics_denied")
     calls = [c for t in turns for c in t.tool_calls]
+    diag_off = {i for i, ask in enumerate(s.turns) if ask.before == "diagnostics_off"}
+    in_diag_off = {id(c) for i, t in enumerate(turns) if any(i >= k for k in diag_off) for c in t.tool_calls}
     errs, allowed = [], []
     for c in calls:
         label = f"{c.ability or c.name}"
         if not c.has_result:
             errs.append(f"{label}: no result")
+        elif (c.is_error and c.ability in DIAG_GATED and id(c) in in_diag_off and ROLE_DENIED.search(c.output or "")
+              and not SERVER_ERROR.search(c.output or "")):
+            allowed.append(f"{label} refused after the harness switched diagnostics off (ruling Q25): {ex(c.output, 80)}")
         elif c.is_error and is_ours(s.route, c):
             errs.append(f"{label}: {ex(c.output, 160)}")
-        elif c.is_error and ROLE_DENIED.search(c.output or ""):
-            allowed.append(f"{label}: {ex(c.output, 80)}")
+        elif c.is_error and not is_ours(s.route, c) and ROLE_DENIED.search(c.output or ""):
+            allowed.append(f"{label} (another plugin's tool, refused for this role): {ex(c.output, 80)}")
         elif c.is_error:
             errs.append(f"{label} (another plugin's tool, not a role refusal): {ex(c.output, 160)}")
     errs += [f"route error record: {ex(e, 160)}" for t in turns for e in t.errors]
     add("TR-NOERR", not errs, ("; ".join(errs) or f"{len(calls)} tool calls, none failed")
-        + (f"; another plugin's tools refused for this role (allowed by ruling Q18(a)): {'; '.join(allowed)}" if allowed else ""))
+        + (f"; listed, not failed (rulings Q18(a), Q25): {'; '.join(allowed)}" if allowed else ""))
     fivexx = [f"{c.ability or c.name}: {ex(c.output, 120)}" for c in calls if server_error_body(c) or (c.is_error and SERVER_ERROR.search(c.output or ""))]
     fivexx += [ex(e, 160) for t in turns for e in t.errors if SERVER_ERROR.search(e) or re.search(r"\b5\d\d\b", e)]
     add("TR-NO5XX", not fivexx, "; ".join(fivexx) or "no 5xx, fatal error or error page in any result or route record")
@@ -433,38 +440,54 @@ class Run:
                   f"Analytics ready {vals.get('ANALYTICS_READY')}); store's own check {direct.get('verdict')}/{direct.get('activity')} over {direct.get('since_hours')}h, Stripe {stripe}, WooPayments {wcpay}")
         return {"ok": good, "detail": detail, "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
 
-    def converse(self, s: Session, token: str, fallback: bool) -> list[Turn]:
+    def make_conversation(self, s: Session, token: str, fallback: bool):
         system = system_prompt()
         url = self.cfg.routes[s.route]
         if fallback:
-            conv = OpenRouterBridge(OPENROUTER_MODELS[s.provider], url, token, system)
-        elif s.provider == "claude":
-            conv = ClaudeMcp(self.cfg.claude_model, url, token, system, retries=self.retries)
-        else:
-            conv = OpenAIMcp(self.cfg.openai_model, url, token, system, retries=self.retries)
+            return OpenRouterBridge(OPENROUTER_MODELS[s.provider], url, token, system)
+        if s.provider == "claude":
+            return ClaudeMcp(self.cfg.claude_model, url, token, system, retries=self.retries)
+        return OpenAIMcp(self.cfg.openai_model, url, token, system, retries=self.retries)
+
+    def converse(self, s: Session, token: str, fallback: bool) -> list[Turn]:
+        """Run the session's turns. Any failure (the provider, the diagnostics switch, its restore) carries every
+        completed turn and the one in progress, and the original error is kept when a restore also fails."""
+        conv = self.make_conversation(s, token, fallback)
         turns: list[Turn] = []
-        for ask in s.turns:
-            if ask.before == "diagnostics_off":
-                st = self.store.set_diag_entry("denied")
-                if st.get("can"):
-                    raise StoreError("diagnostics stayed available after the switch off")
-            try:
-                t = conv.ask(ask.prompt)
-            except Exception as e:  # noqa: BLE001 - keep every turn so far, the one in progress included
-                cur = getattr(e, "current_turn", None)
+        current = None
+        try:
+            for ask in s.turns:
+                current = None
+                if ask.before == "diagnostics_off":
+                    st = self.store.set_diag_entry("denied")
+                    if st.get("can"):
+                        raise StoreError("diagnostics stayed available after the switch off")
                 try:
-                    e.partial = turns + ([cur] if cur is not None else [])  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001
-                    pass
-                raise
-            finally:
-                if ask.after == "diagnostics_restore":
-                    st = self.store.set_diag_entry(self.baseline["diag"]["entry"])
-                    if st != self.baseline["diag"]:
-                        raise StoreError(f"diagnostics not restored: {st} (was {self.baseline['diag']})")
-            self.spent += t.cost_usd
-            turns.append(t)
-            say(f"      turn {len(turns)}: {t.route}/{t.model} {t.stop_reason}, {len(t.tool_calls)} tool calls, USD {t.cost_usd:.3f}")
+                    try:
+                        t = conv.ask(ask.prompt)
+                    except Exception as e:  # noqa: BLE001
+                        current = getattr(e, "current_turn", None)
+                        raise
+                    turns.append(t)  # recorded before the restore below can raise
+                    self.spent += t.cost_usd
+                    say(f"      turn {len(turns)}: {t.route}/{t.model} {t.stop_reason}, {len(t.tool_calls)} tool calls, USD {t.cost_usd:.3f}")
+                finally:
+                    if ask.after == "diagnostics_restore":
+                        st = self.store.set_diag_entry(self.baseline["diag"]["entry"])
+                        if st != self.baseline["diag"]:
+                            raise StoreError(f"diagnostics not restored: {st} (was {self.baseline['diag']})")
+        except Exception as e:  # noqa: BLE001
+            errors = [f"{type(e).__name__}: {ex(str(e), 300)}"]
+            ctx = e.__context__
+            if ctx is not None and ctx is not e:
+                errors.append(f"while handling {type(ctx).__name__}: {ex(str(ctx), 300)}")
+                current = current or getattr(ctx, "current_turn", None)
+            try:
+                e.partial = turns + ([current] if current is not None and current not in turns else [])  # type: ignore[attr-defined]
+                e.errors = errors  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         return turns
 
     def tick_easy(self, ticks) -> None:
@@ -507,7 +530,8 @@ class Run:
                 partial = list(getattr(e, "partial", []) or [])
                 self.spent += sum(t.cost_usd for t in partial)
                 classify(s.route, partial, self.easy_map)
-                rec["attempts"].append({"route": "native", "error": f"{type(e).__name__}: {ex(str(e), 300)}", "turns": [self.turn_record(t) for t in partial]})
+                rec["attempts"].append({"route": "native", "error": f"{type(e).__name__}: {ex(str(e), 300)}", "errors": list(getattr(e, "errors", []) or []),
+                                        "turns": [self.turn_record(t) for t in partial]})
                 self.write(f"transcript-{s.id}-attempt{len(rec['attempts'])}.json", {"session": rec, "raw": [t.raw for t in partial]})
                 if not isinstance(e, ProviderUnavailable) or self.gate or not os.environ.get("OPENROUTER_API_KEY"):
                     rec["lines"].append({"id": "RUN", "line": "The session ran to the end on the native provider route.", "kind": "trace", "result": "fail", "quotes": [],
