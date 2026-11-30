@@ -1716,7 +1716,7 @@ final class CardTestingRules {
 		if ( 'likely_attack' === $e['verdict'] ) {
 			$text = sprintf(
 				/* translators: 1: failed orders, for example "120 failed orders", 2: start time, 3: end time, 4: where they were paid, 5: orders with no recorded marketing source, 6: orders in the 3 largest recorded networks, 7: orders with a saved network. */
-				__( 'This pattern is consistent with likely card testing: %1$s were created between %2$s and %3$s for %4$s. %5$s of them had no recorded marketing source, and the 3 largest recorded networks held %6$s of the %7$s with a saved network. A payment fault is still possible.', 'blaze-mcp-toolkit-for-woocommerce' ),
+				__( 'This pattern is consistent with likely card testing: %1$s were created between %2$s and %3$s for %4$s. %5$s of them had no recorded marketing source, and the 3 largest recorded networks (address blocks, not single addresses) held %6$s of the %7$s with a saved network. A payment fault is still possible.', 'blaze-mcp-toolkit-for-woocommerce' ),
 				$count,
 				$from,
 				$to,
@@ -1923,7 +1923,7 @@ final class CardTestingRules {
 			case 'cause_unverified':
 				return __( 'This check reads order records only. It cannot confirm who or what caused failed orders, and it never checks the payment provider\'s records.', 'blaze-mcp-toolkit-for-woocommerce' );
 			case 'recorded_network_limits':
-				return __( 'Recorded networks group the network details saved on orders. Offices, mobile carriers and proxies put many shoppers in one network, and card testers can spread over many, so networks are only supporting evidence.', 'blaze-mcp-toolkit-for-woocommerce' );
+				return __( 'Recorded networks group the network details saved on orders into address blocks (an IPv4 /24 or IPv6 /64), not single IP addresses. Offices, mobile carriers and proxies put many shoppers in one network, and card testers can spread over many, so networks are only supporting evidence.', 'blaze-mcp-toolkit-for-woocommerce' );
 			case 'missing_origin_orders':
 				return __( 'Some orders have no record of where they came from. They are assessed separately and can at most be a possible sign of card testing.', 'blaze-mcp-toolkit-for-woocommerce' );
 			case 'other_origin_orders':
