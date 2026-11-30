@@ -2,13 +2,15 @@
 
 - Claude: the Anthropic Messages API with the MCP connector (the API connects to the store's MCP URL).
 - OpenAI: the Responses API with a remote MCP tool (OpenAI connects to the store's MCP URL).
-- OpenRouter: fallback only, when a provider errors, rate-limits or is down. OpenRouter has no remote
-  MCP connector, so this harness bridges: it lists the store's MCP tools itself, offers them as
-  functions and runs each call against the same MCP URL with the same token.
+- OpenRouter: development fallback only, when a provider errors, rate-limits or is down. OpenRouter has
+  no remote MCP connector, so this harness bridges: it lists the store's MCP tools itself, offers them
+  as functions and runs each call against the same MCP URL with the same token. A bridge run never
+  stands in for the native provider routes in a release gate.
 
-Every turn is normalised into a Turn: the answer text, each tool call with its arguments, error flag
-and output, the route and model that answered, and token usage with its cost. Raw API responses are
-kept for the transcript.
+Every turn is normalised into a Turn: the answer (text after the last tool result), the text shown
+while tools ran, each tool call with its arguments, result and error flag, any route or provider error
+record, refusal and stop state, the route and model that answered, and token usage with its cost. Raw
+API responses are kept for the transcript (scrubbed before writing).
 """
 
 from __future__ import annotations
@@ -34,7 +36,11 @@ RETRYABLE = {429, 500, 502, 503, 504, 529}
 
 
 class ProviderUnavailable(RuntimeError):
-    """The provider itself failed (rate limit, overload, 5xx, network): the session may fall back."""
+    """The provider itself failed (rate limit, overload, 5xx, network). Carries the turns already done."""
+
+    def __init__(self, message: str, partial: list | None = None):
+        super().__init__(message)
+        self.partial = partial or []
 
 
 @dataclass
@@ -44,14 +50,17 @@ class ToolCall:
     is_error: bool
     output: str
     ability: str | None = None
+    has_result: bool = True
 
 
 @dataclass
 class Turn:
     prompt: str
     answer: str = ""     # the reply after the last tool result: what "the answer" means in the pass lines
-    preamble: str = ""   # text the model wrote before or between tool calls (also shown to the owner)
+    preamble: str = ""   # text shown before or between tool calls
     tool_calls: list[ToolCall] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)  # route or provider error records (not tool results)
+    refusal: bool = False
     route: str = ""
     model: str = ""
     stop_reason: str = ""
@@ -98,7 +107,7 @@ class ClaudeMcp:
         turn = Turn(prompt=prompt, route=self.route)
         self.messages.append({"role": "user", "content": prompt})
         pending: dict[str, ToolCall] = {}
-        texts: list[str] = []  # every text block in order, reset into `before` at each tool result
+        texts: list[str] = []
         before: list[str] = []
         for _ in range(10):  # pause_turn continuations
             try:
@@ -126,16 +135,19 @@ class ClaudeMcp:
                 if b.type == "text":
                     texts.append(b.text)
                 elif b.type == "mcp_tool_use":
-                    pending[b.id] = ToolCall(name=b.name, arguments=dict(b.input or {}), is_error=False, output="")
+                    pending[b.id] = ToolCall(name=b.name, arguments=dict(b.input or {}), is_error=False, output="", has_result=False)
                     turn.tool_calls.append(pending[b.id])
                 elif b.type == "mcp_tool_result":
                     before.extend(texts)
                     texts = []
                     tc = pending.get(b.tool_use_id)
                     out = b.content if isinstance(b.content, str) else "\n".join(getattr(p, "text", "") for p in (b.content or []))
-                    if tc is not None:
+                    if tc is None:
+                        turn.errors.append(f"tool result with no matching call ({b.tool_use_id})")
+                    else:
                         tc.is_error = bool(b.is_error)
                         tc.output = out
+                        tc.has_result = True
             u = msg.usage
             cached = int(getattr(u, "cache_read_input_tokens", 0) or 0)
             inp = int(u.input_tokens or 0) + int(getattr(u, "cache_creation_input_tokens", 0) or 0)
@@ -144,6 +156,8 @@ class ClaudeMcp:
             turn.cost_usd += _cost(msg.model, inp, int(u.output_tokens or 0), cached)
             turn.model = msg.model
             turn.stop_reason = msg.stop_reason or ""
+            if msg.stop_reason == "refusal":
+                turn.refusal = True
             if msg.stop_reason != "pause_turn":
                 break
         turn.answer = "\n\n".join(t for t in texts if t.strip())
@@ -201,11 +215,25 @@ class OpenAIMcp:
                 before.extend(texts)
                 texts = []
                 err = getattr(item, "error", None)
+                out = getattr(item, "output", None)
                 turn.tool_calls.append(ToolCall(
-                    name=item.name, arguments=_json_arg(item.arguments), is_error=bool(err), output=(item.output or "") if not err else str(err),
+                    name=item.name, arguments=_json_arg(item.arguments), is_error=bool(err),
+                    output=(out or "") if not err else str(err), has_result=(out is not None or err is not None),
                 ))
+            elif item.type == "mcp_list_tools":
+                if getattr(item, "error", None):
+                    turn.errors.append(f"tool list error: {item.error}")
+            elif item.type == "mcp_approval_request":
+                turn.errors.append(f"unexpected approval request for {getattr(item, 'name', '?')}")
             elif item.type == "message":
-                texts.extend(c.text for c in item.content if getattr(c, "type", "") == "output_text")
+                for c in item.content:
+                    if getattr(c, "type", "") == "output_text":
+                        texts.append(c.text)
+                    elif getattr(c, "type", "") == "refusal":
+                        turn.refusal = True
+                        texts.append(getattr(c, "refusal", "") or "")
+        if getattr(r, "error", None):
+            turn.errors.append(f"response error: {r.error}")
         turn.answer = "\n\n".join(t for t in texts if t.strip())
         turn.preamble = "\n\n".join(t for t in before if t.strip())
         turn.model = r.model
@@ -219,7 +247,7 @@ class OpenAIMcp:
 
 
 class OpenRouterBridge:
-    """Fallback: a model through OpenRouter, with this harness as the MCP client."""
+    """Development fallback: a model through OpenRouter, with this harness as the MCP client."""
 
     route = "openrouter"
 
@@ -260,6 +288,8 @@ class OpenRouterBridge:
             choice = r.choices[0]
             m = choice.message
             self.messages.append(m.model_dump(mode="json", exclude_none=True))
+            if getattr(m, "refusal", None):
+                turn.refusal = True
             if not m.tool_calls:
                 turn.answer = m.content or ""
                 turn.preamble = "\n\n".join(x for x in before if x.strip())
@@ -275,6 +305,7 @@ class OpenRouterBridge:
                     out, err = result_text(res), bool(res.get("isError"))
                 except McpError as e:
                     out, err = str(e), True
+                    turn.errors.append(f"route error on {name}: {e}")
                 turn.tool_calls.append(ToolCall(name=name, arguments=args, is_error=err, output=out))
                 self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
         turn.stop_reason = "tool_loop_limit"

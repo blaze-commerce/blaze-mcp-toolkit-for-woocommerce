@@ -23,6 +23,8 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
+from redact import REDACTOR
+
 
 class OAuthError(RuntimeError):
     """Sign-in failed; the message never holds a secret."""
@@ -162,6 +164,7 @@ def sign_in(
 
         # 2. Authorization request; follow same-site redirects until the consent screen.
         verifier, challenge = _pkce()
+        REDACTOR.register(verifier)
         state = secrets.token_urlsafe(24)
         params = {
             "response_type": "code",
@@ -207,6 +210,7 @@ def sign_in(
             raise OAuthError("state mismatch on the authorization response")
         if "code" not in q:
             raise OAuthError(f"authorization denied: {_redirect_error(loc)}")
+        REDACTOR.register(q["code"][0])
 
         # 4. Code exchange with the PKCE verifier (public client).
         t = c.post(
@@ -223,6 +227,8 @@ def sign_in(
         if t.status_code != 200:
             raise OAuthError(f"token endpoint answered HTTP {t.status_code}: {_json_error(t)}")
         tok = t.json()
+        REDACTOR.register(tok.get("access_token"))
+        REDACTOR.register(tok.get("refresh_token"))
         if tok.get("token_type", "").lower() != "bearer" or not tok.get("access_token"):
             raise OAuthError("token endpoint returned no bearer access token")
         return Session(tok["access_token"], tok.get("refresh_token"), int(tok.get("expires_in", 0)), ep)
@@ -253,6 +259,6 @@ def _json_error(r: httpx.Response) -> str:
         return _text_excerpt(r.text)
 
 
-def _text_excerpt(text: str, n: int = 160) -> str:
+def _text_excerpt(text: str, n: int = 80) -> str:
     t = re.sub(r"<[^>]+>", " ", text or "")
-    return re.sub(r"\s+", " ", html.unescape(t)).strip()[:n]
+    return REDACTOR.text(re.sub(r"\s+", " ", html.unescape(t)).strip()[:n])
