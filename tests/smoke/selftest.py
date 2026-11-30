@@ -218,11 +218,17 @@ class FakeStore:
         self._maybe("sessions")
         return {"wp_removed": 2, "wp_left": 0, "wp_baseline": 0, "mcp_removed": 2, "mcp_left": 0, "mcp_baseline": 0}
 
+    def option_snapshot(self, names=None):
+        return {"o": {"present": False}}
+
+    def sessions(self, cid):
+        return {"wp": [], "mcp": []}
+
 
 def cleanup_with(fake):
     run = object.__new__(smoke.Run)
     run.store, run.seeded, run.easy_changed, run.cleanup = fake, True, True, []
-    run.baseline = {"diag": {"entry": "granted", "can": True}, "easy": ["a"], "sessions": {"wp": [], "mcp": []}}
+    run.baseline = {"diag": {"entry": "granted", "can": True}, "easy": ["a"], "sessions": {"wp": [], "mcp": []}, "fixture_options": {"o": {"present": False}}}
     run.cfg = SimpleNamespace(client_id="cid")
     with contextlib.redirect_stdout(io.StringIO()):
         good = run.run_cleanup()
@@ -236,6 +242,150 @@ for broken in ("fixture-cleanup", "diag", "easy-write", "sessions"):
     ok(not good and len(steps) == 4 and "sessions" in calls and "fixture-cleanup" in calls, f"cleanup: every step still runs when {broken} fails")
 okz, _ = smoke.Store.zero({"ORDERS_LEFT": "0"}, ("ORDERS_LEFT", "LOGS_LEFT"))
 ok(not okz, "a missing remnant field is never read as zero")
+
+# ---- pass4g regressions: redaction at the cut, restoration, retries, partial turns ----------------------
+import os  # noqa: E402
+import re  # noqa: E402
+import tempfile  # noqa: E402
+
+import anthropic  # noqa: E402
+import httpx  # noqa: E402
+
+import oauth  # noqa: E402
+import providers  # noqa: E402
+import store as store_mod  # noqa: E402
+
+CUT = "cutsentinel-ABCDEFGHIJKLMNOPQRSTUV-0123456789"
+_redact.REDACTOR.register(CUT)
+
+
+def leaks(text: str) -> bool:
+    """Any 6-character piece of the sentinel left in the text."""
+    return any(CUT[i:i + 6] in text for i in range(len(CUT) - 5))
+
+
+ok(not leaks(oauth._text_excerpt("x" * 70 + CUT + "y" * 50, 80)), "OAuth excerpt: a credential across the cut leaves no fragment")
+with tempfile.TemporaryDirectory() as td:
+    script = Path(td) / "fakewp.py"
+    script.write_text("import sys\nsys.stderr.write('z' * 190 + %r + '\\n')\nsys.exit(1)\n" % CUT)
+    fake = store_mod.Store(f"{sys.executable} {script}", "u")
+    try:
+        fake.run("eval", "x")
+        ok(False, "WP-CLI failure raises")
+    except store_mod.StoreError as e:
+        ok(not leaks(str(e)), "WP-CLI error excerpt: a credential across the cut leaves no fragment")
+tl = smoke.trace_lines(S_direct, [T([rec_call(scenarios.CARD, out=card_out()), ToolCall("mcp-adapter-execute-ability", {"ability_name": "ewpa/x"}, True, "e" * 150 + CUT, "ewpa/x")])], TX)
+ok(not leaks(json.dumps(tl)), "trace reasons: a credential across the cut leaves no fragment")
+fixture_keys = re.findall(r"'([a-z_]+)'\s*=>", re.search(r"BLZMCP_CARDFX_SETTINGS = array\((.*?)\);", store_mod.FIXTURE.read_text(), re.S).group(1))
+ok(tuple(fixture_keys) == store_mod.FIXTURE_OPTIONS, "the snapshotted options are exactly the fixture's settings")
+
+
+class FakeStore2(FakeStore):
+    def __init__(self, fail=(), restored="1", options_after=None, sessions_after=None):
+        super().__init__(fail)
+        self.restored, self.options_after, self.sessions_after = restored, options_after, sessions_after
+
+    def fixture(self, cmd):
+        out = super().fixture(cmd)
+        if cmd == "cleanup":
+            out["SETTINGS_RESTORED"] = self.restored
+        return out
+
+    def option_snapshot(self, names=None):
+        self._maybe("options")
+        return self.options_after if self.options_after is not None else {"o": {"present": False}}
+
+    def sessions(self, cid):
+        self._maybe("sessions-read")
+        return self.sessions_after if self.sessions_after is not None else {"wp": [], "mcp": []}
+
+
+def cleanup2(fake, seeded=True):
+    run = object.__new__(smoke.Run)
+    run.store, run.seeded, run.easy_changed, run.cleanup = fake, seeded, True, []
+    run.baseline = {"diag": {"entry": "granted", "can": True}, "easy": ["a"], "sessions": {"wp": [], "mcp": []}, "fixture_options": {"o": {"present": False}}}
+    run.cfg = SimpleNamespace(client_id="cid")
+    with contextlib.redirect_stdout(io.StringIO()):
+        good = run.run_cleanup()
+    return good, {c["code"]: c["result"] for c in run.cleanup}
+
+
+good, st = cleanup2(FakeStore2())
+ok(good, "cleanup passes when settings, options and sessions match their snapshots")
+good, st = cleanup2(FakeStore2(restored="0"))
+ok(not good and st["fixture-removed"] == "fail", "cleanup fails when the fixture reports SETTINGS_RESTORED=0")
+good, st = cleanup2(FakeStore2(options_after={"o": {"present": True, "value": "yes"}}))
+ok(not good and st["fixture-removed"] == "fail", "cleanup fails when an option differs from its snapshot")
+good, st = cleanup2(FakeStore2(sessions_after={"wp": ["k1"], "mcp": []}))
+ok(not good and st["sessions-ended"] == "fail", "cleanup fails when a session is still there after deletion (reread)")
+run = object.__new__(smoke.Run)
+run.store, run.seeded = FakeStore2(fail={"fixture-seed"}), False
+try:
+    run.seed()
+except RuntimeError:
+    pass
+ok(run.seeded, "a seed interrupted after it started still marks the store for cleanup")
+run = object.__new__(smoke.Run)
+run.store, run.easy_changed = FakeStore2(fail={"easy-write"}), False
+try:
+    run.tick_easy(["a", "b"])
+except RuntimeError:
+    pass
+ok(run.easy_changed, "an Easy MCP AI write that fails still marks the list for restoration")
+
+os.environ.setdefault("ANTHROPIC_API_KEY", "offline-test-placeholder")  # the clients need a key to construct; no call is made
+os.environ.setdefault("OPENAI_API_KEY", "offline-test-placeholder")
+ok(providers.ClaudeMcp("m", "https://x", "t", "s", retries=0).client.max_retries == 0, "Claude requests are not retried in a gate run")
+ok(providers.OpenAIMcp("m", "https://x", "t", "s", retries=0).client.max_retries == 0, "OpenAI requests are not retried in a gate run")
+gate_run = smoke.Run(SimpleNamespace(wp_cli="true", user="u", max_cost=1, client_id="c"), Path(tempfile.gettempdir()), scenarios.SESSIONS, True, None, None, None)
+ok(gate_run.retries == 0, "a gate run sets native retries to 0")
+
+
+class _Msg:
+    def __init__(self, content, stop):
+        self.content, self.stop_reason, self.model = content, stop, "claude-test"
+        self.usage = SimpleNamespace(input_tokens=1, output_tokens=1, cache_read_input_tokens=0, cache_creation_input_tokens=0)
+
+    def model_dump(self, mode=None):
+        return {"stop_reason": self.stop_reason}
+
+
+class _Stream:
+    def __init__(self, item):
+        self.item = item
+
+    def __enter__(self):
+        if isinstance(self.item, Exception):
+            raise self.item
+        return SimpleNamespace(get_final_message=lambda: self.item)
+
+    def __exit__(self, *a):
+        return False
+
+
+first = _Msg([SimpleNamespace(type="mcp_tool_use", id="u1", name="mcp-adapter-execute-ability", input={"ability_name": scenarios.CARD}),
+              SimpleNamespace(type="mcp_tool_result", tool_use_id="u1", is_error=False, content=[SimpleNamespace(text=card_out())]),
+              SimpleNamespace(type="text", text="Checking further")], "pause_turn")
+queue = [first, anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))]
+cm = providers.ClaudeMcp("m", "https://x", "t", "s", retries=0)
+cm.client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=lambda **kw: _Stream(queue.pop(0)))))
+try:
+    cm.ask("q")
+    ok(False, "a lost connection after a pause raises")
+except providers.ProviderUnavailable as e:
+    cur = getattr(e, "current_turn", None)
+    ok(cur is not None and len(cur.tool_calls) == 1 and cur.tool_calls[0].has_result and len(cur.raw) == 1,
+       "a pause_turn then a connection failure keeps the partial turn (its call, result and raw record)")
+
+gr = object.__new__(smoke.Run)
+gr.cfg = SimpleNamespace(judge_model="m")
+_orig = judge.grade
+judge.grade = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("judge down"))
+try:
+    lines_out, recd = gr.grade_safely([L_pos], [T([])], "ev", True)
+finally:
+    judge.grade = _orig
+ok(lines_out[0]["result"] == "unclear" and "judge" in recd.get("error", ""), "a judge failure leaves every answer line unclear and records why")
 
 # ---- the frozen rubric ----------------------------------------------------------------------------
 FROZEN = {

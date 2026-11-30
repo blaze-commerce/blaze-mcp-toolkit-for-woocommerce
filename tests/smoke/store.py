@@ -22,7 +22,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from redact import REDACTOR
+from redact import REDACTOR, ex
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "tests" / "matrix" / "card-testing-fixture.php"
@@ -30,6 +30,14 @@ DIAG_CAP = "blzmcp_view_diagnostics"
 FIXTURE_LEFT = ("ORDERS_LEFT", "LOGS_LEFT", "SAVED_LEFT")
 CLEANUP_LEFT = ("STATS_LEFT", "IMPORT_JOBS_LEFT")
 OURS = ("blaze-mcp-toolkit/", "wc-analytics/")
+# The options the card-testing fixture saves and sets (BLZMCP_CARDFX_SETTINGS); the self-test pins this list to the fixture.
+FIXTURE_OPTIONS = (
+    "woocommerce_feature_rate_limit_checkout_enabled",
+    "woocommerce_feature_order_attribution_enabled",
+    "woocommerce_logs_default_handler",
+    "woocommerce_logs_logging_enabled",
+    "woocommerce_logs_level_threshold",
+)
 
 
 class StoreError(RuntimeError):
@@ -65,7 +73,7 @@ class Store:
         except subprocess.TimeoutExpired:
             raise StoreError(f"wp {args[0]} timed out after {self.timeout}s") from None
         if p.returncode != 0:
-            raise StoreError(f"wp {args[0]} failed (exit {p.returncode}): {REDACTOR.text(p.stderr.strip()[-200:])}")
+            raise StoreError(f"wp {args[0]} failed (exit {p.returncode}): {ex(p.stderr.strip(), 200, tail=True)}")
         return p.stdout
 
     def eval(self, php: str, user: str | None = None) -> str:
@@ -93,6 +101,14 @@ class Store:
         nonzero = {k: vals[k] for k in keys if k in vals and vals[k] != "0"}
         ok = not missing and not nonzero
         return ok, ", ".join(f"{k}={vals.get(k, 'missing')}" for k in keys)
+
+    def option_snapshot(self, names=FIXTURE_OPTIONS) -> dict:
+        """Each option's raw state: absent, or present with its value (compared before and after the run)."""
+        return self.eval_json(
+            f"$names = json_decode( {_php_str(json.dumps(list(names)))}, true ); $out = array(); $absent = '__blzmcp_absent__';"
+            " foreach ( $names as $n ) { $v = get_option( $n, $absent ); $out[ $n ] = ( $absent === $v ) ? array( 'present' => false ) : array( 'present' => true, 'value' => $v ); }"
+            " echo wp_json_encode( $out );"
+        )
 
     # -- the smoke user ---------------------------------------------------------------------
 

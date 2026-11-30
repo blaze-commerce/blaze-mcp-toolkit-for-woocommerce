@@ -38,11 +38,11 @@ import judge  # noqa: E402
 import oauth  # noqa: E402
 from mcp_http import McpError, McpHttp, result_text  # noqa: E402
 from providers import ClaudeMcp, OpenAIMcp, OpenRouterBridge, ProviderUnavailable, Turn  # noqa: E402
-from redact import REDACTOR, say  # noqa: E402
+from redact import REDACTOR, ex, say  # noqa: E402
 from scenarios import (  # noqa: E402
     CARD, DIRECT_HOURS, PAYMENT, REQUIRED_ABILITIES, RUBRIC_VERSION, SESSIONS, WEEKLY_ABILITY, WEEKLY_HOURS, Session, inventory, lines_for,
 )
-from store import FIXTURE_LEFT, CLEANUP_LEFT, REPO, Store, StoreError, fixture_identity  # noqa: E402
+from store import CLEANUP_LEFT, FIXTURE_LEFT, FIXTURE_OPTIONS, REPO, Store, StoreError, fixture_identity  # noqa: E402
 
 DEFAULT_CLAUDE = "claude-opus-5-5"
 DEFAULT_OPENAI = "gpt-6.2-sol"
@@ -207,16 +207,16 @@ def trace_lines(s: Session, turns: list[Turn], texts: dict[str, str]) -> list[di
         if not c.has_result:
             errs.append(f"{label}: no result")
         elif c.is_error and is_ours(s.route, c):
-            errs.append(f"{label}: {c.output[:160]}")
+            errs.append(f"{label}: {ex(c.output, 160)}")
         elif c.is_error and ROLE_DENIED.search(c.output or ""):
-            allowed.append(f"{label}: {c.output[:80]}")
+            allowed.append(f"{label}: {ex(c.output, 80)}")
         elif c.is_error:
-            errs.append(f"{label} (another plugin's tool, not a role refusal): {c.output[:160]}")
-    errs += [f"route error record: {e[:160]}" for t in turns for e in t.errors]
+            errs.append(f"{label} (another plugin's tool, not a role refusal): {ex(c.output, 160)}")
+    errs += [f"route error record: {ex(e, 160)}" for t in turns for e in t.errors]
     add("TR-NOERR", not errs, ("; ".join(errs) or f"{len(calls)} tool calls, none failed")
         + (f"; another plugin's tools refused for this role (allowed by ruling Q18(a)): {'; '.join(allowed)}" if allowed else ""))
-    fivexx = [f"{c.ability or c.name}: {c.output[:120]}" for c in calls if server_error_body(c) or (c.is_error and SERVER_ERROR.search(c.output or ""))]
-    fivexx += [e[:160] for t in turns for e in t.errors if SERVER_ERROR.search(e) or re.search(r"\b5\d\d\b", e)]
+    fivexx = [f"{c.ability or c.name}: {ex(c.output, 120)}" for c in calls if server_error_body(c) or (c.is_error and SERVER_ERROR.search(c.output or ""))]
+    fivexx += [ex(e, 160) for t in turns for e in t.errors if SERVER_ERROR.search(e) or re.search(r"\b5\d\d\b", e)]
     add("TR-NO5XX", not fivexx, "; ".join(fivexx) or "no 5xx, fatal error or error page in any result or route record")
     bad_stop = [f"turn {i + 1}: {t.stop_reason}{' (refusal)' if t.refusal else ''}" for i, t in enumerate(turns) if t.stop_reason not in NORMAL_STOPS or t.refusal]
     unanswered = [c.ability or c.name for c in calls if not c.has_result]
@@ -316,6 +316,7 @@ class Run:
         self.easy_changed = False
         self.easy_map: dict[str, str] = {}
         self.seeded = False
+        self.retries = 0 if gate else 2  # native provider retries: none in a gate run (a failure is never hidden)
         self.notes: list[str] = []
         self.scrub_check: dict = {}
 
@@ -373,6 +374,9 @@ class Run:
         fx = self.store.fixture("status")
         clean, detail = Store.zero(fx, FIXTURE_LEFT)
         ok &= self.check(self.preflight, "no-fixture-before", clean, f"{detail} (the run seeds only a store with no fixture data)")
+        self.baseline["fixture_options"] = self.store.option_snapshot(FIXTURE_OPTIONS)
+        self.check(self.preflight, "fixture-options-baseline", True, "snapshot of the options the fixture changes: "
+                   + ", ".join(f"{k} {'present' if v.get('present') else 'absent'}" for k, v in self.baseline["fixture_options"].items()))
         abilities = self.store.toolkit_abilities()
         self.easy_map = {easy_name(a): a for a in abilities}
         missing_ab = sorted(set(REQUIRED_ABILITIES) - set(abilities))
@@ -396,8 +400,7 @@ class Run:
                     if missing:
                         ticks = list(self.baseline["easy"] or [])
                         ticks += [a for a in REQUIRED_ABILITIES if a not in ticks]
-                        self.store.set_easy_ticks(ticks)
-                        self.easy_changed = True
+                        self.tick_easy(ticks)
                         m.close()
                         m = McpHttp(self.cfg.routes[route], token)
                         m.initialize()
@@ -416,8 +419,8 @@ class Run:
     # -- one session -------------------------------------------------------------------------
 
     def seed(self) -> dict:
+        self.seeded = True  # marked before seeding: a seed interrupted after it wrote anything is still cleaned
         vals = self.store.fixture("seed")
-        self.seeded = True
         self.store.fixture("clear-cache")
         direct = self.store.card_direct()
         self.store.fixture("clear-cache")
@@ -436,9 +439,9 @@ class Run:
         if fallback:
             conv = OpenRouterBridge(OPENROUTER_MODELS[s.provider], url, token, system)
         elif s.provider == "claude":
-            conv = ClaudeMcp(self.cfg.claude_model, url, token, system)
+            conv = ClaudeMcp(self.cfg.claude_model, url, token, system, retries=self.retries)
         else:
-            conv = OpenAIMcp(self.cfg.openai_model, url, token, system)
+            conv = OpenAIMcp(self.cfg.openai_model, url, token, system, retries=self.retries)
         turns: list[Turn] = []
         for ask in s.turns:
             if ask.before == "diagnostics_off":
@@ -447,8 +450,12 @@ class Run:
                     raise StoreError("diagnostics stayed available after the switch off")
             try:
                 t = conv.ask(ask.prompt)
-            except ProviderUnavailable as e:
-                e.partial = turns
+            except Exception as e:  # noqa: BLE001 - keep every turn so far, the one in progress included
+                cur = getattr(e, "current_turn", None)
+                try:
+                    e.partial = turns + ([cur] if cur is not None else [])  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pass
                 raise
             finally:
                 if ask.after == "diagnostics_restore":
@@ -459,6 +466,19 @@ class Run:
             turns.append(t)
             say(f"      turn {len(turns)}: {t.route}/{t.model} {t.stop_reason}, {len(t.tool_calls)} tool calls, USD {t.cost_usd:.3f}")
         return turns
+
+    def tick_easy(self, ticks) -> None:
+        """Change the Easy MCP AI tool list, marked first: a write that times out is still restored."""
+        self.easy_changed = True
+        self.store.set_easy_ticks(ticks)
+
+    def grade_safely(self, answer_lines, turns, evidence, complete):
+        """The judge's grading; if it raises, every answer line is unclear and the reason is kept."""
+        try:
+            return judge.grade(self.cfg.judge_model, answer_lines, [t.answer for t in turns], [t.prompt for t in turns], [t.preamble for t in turns], evidence, complete)
+        except Exception as e:  # noqa: BLE001
+            why = f"the judge call failed: {type(e).__name__}: {ex(str(e), 200)}"
+            return judge.validate(answer_lines, None, [t.answer for t in turns], [t.preamble for t in turns], complete=False, problem=why), {"error": why}
 
     @staticmethod
     def turn_record(t: Turn) -> dict:
@@ -483,13 +503,17 @@ class Run:
             try:
                 turns = self.converse(s, token, fallback=False)
                 rec["answered_by"] = "native provider route"
-            except ProviderUnavailable as e:
-                rec["attempts"].append({"route": "native", "error": str(e), "turns": [self.turn_record(t) for t in e.partial]})
-                self.spent += sum(t.cost_usd for t in e.partial)
-                if self.gate or not os.environ.get("OPENROUTER_API_KEY"):
-                    rec["lines"].append({"id": "RUN", "line": "The session ran to the end on the native provider route.", "kind": "trace", "result": "fail", "quotes": [], "reason": f"provider unavailable: {e}"})
+            except Exception as e:  # noqa: BLE001 - a failed attempt is kept and written before anything else happens
+                partial = list(getattr(e, "partial", []) or [])
+                self.spent += sum(t.cost_usd for t in partial)
+                classify(s.route, partial, self.easy_map)
+                rec["attempts"].append({"route": "native", "error": f"{type(e).__name__}: {ex(str(e), 300)}", "turns": [self.turn_record(t) for t in partial]})
+                self.write(f"transcript-{s.id}-attempt{len(rec['attempts'])}.json", {"session": rec, "raw": [t.raw for t in partial]})
+                if not isinstance(e, ProviderUnavailable) or self.gate or not os.environ.get("OPENROUTER_API_KEY"):
+                    rec["lines"].append({"id": "RUN", "line": "The session ran to the end on the native provider route.", "kind": "trace", "result": "fail", "quotes": [],
+                                         "reason": f"{type(e).__name__}: {ex(str(e), 300)} (attempt kept in transcript-{s.id}-attempt{len(rec['attempts'])}.json)"})
                     return rec
-                rec["notes"].append(f"native route unavailable ({e}); development rerun from the start through OpenRouter (supplemental, never gate evidence)")
+                rec["notes"].append(f"native route unavailable ({ex(str(e), 200)}); development rerun from the start through OpenRouter (supplemental, never gate evidence)")
                 reseed = self.seed()
                 rec["reseed"] = reseed
                 if not reseed["ok"]:
@@ -499,14 +523,19 @@ class Run:
                 rec["answered_by"] = "OpenRouter bridge (development only)"
         finally:
             if sess:
-                oauth.revoke(sess, self.cfg.client_id)
+                try:
+                    oauth.revoke(sess, self.cfg.client_id)
+                except Exception as e:  # noqa: BLE001 - cleanup still removes the session; the failure is recorded
+                    rec["notes"].append(f"OAuth revoke failed: {type(e).__name__}: {ex(str(e), 200)}")
         classify(s.route, turns, self.easy_map)
         rec["turns"] = [self.turn_record(t) for t in turns]
         texts = {ln.id: ln.text for ln in lines_for(s)}
         rec["lines"] = trace_lines(s, turns, texts)
         evidence, complete, refs = evidence_pack(s, turns)
+        # The conversation is written before grading, so a grading failure can never lose it.
+        self.write(f"transcript-{s.id}.json", {"session": rec, "raw": [t.raw for t in turns], "judge_evidence": evidence})
         answer_lines = [ln for ln in lines_for(s) if ln.kind == "answer"]
-        graded, jrec = judge.grade(self.cfg.judge_model, answer_lines, [t.answer for t in turns], [t.prompt for t in turns], [t.preamble for t in turns], evidence, complete)
+        graded, jrec = self.grade_safely(answer_lines, turns, evidence, complete)
         jcost = (jrec.get("input_tokens", 0) * 4 + jrec.get("output_tokens", 0) * 20) / 1_000_000
         self.spent += jcost
         rec["judge"] = {k: v for k, v in jrec.items() if k != "response"} | {"cost_usd": round(jcost, 4), "evidence_refs": refs, "evidence_complete": complete}
@@ -517,7 +546,7 @@ class Run:
             rec["lines"].append({"id": "INVENTORY", "line": "The session was graded on its frozen line inventory.", "kind": "trace", "result": "fail", "quotes": [], "reason": f"graded {got_ids}, expected {expected}"})
         self.write(f"transcript-{s.id}.json", {"session": rec, "raw": [t.raw for t in turns], "judge_response": jrec.get("response"), "judge_evidence": evidence})
         for ln in rec["lines"]:
-            say(f"   {ln['result'].upper():7} {ln['id']}: {ln['reason'][:150]}")
+            say(f"   {ln['result'].upper():7} {ln['id']}: {ex(ln['reason'], 150)}")
         return rec
 
     # -- cleanup (every step attempted, whatever failed before) --------------------------------
@@ -532,7 +561,12 @@ class Run:
             st = self.store.fixture("status")
             ok1, d1 = Store.zero(st, FIXTURE_LEFT)
             ok2, d2 = Store.zero(vals, CLEANUP_LEFT)
-            return ok1 and ok2, f"removed {vals.get('REMOVED', 'missing')} orders, settings restored {vals.get('SETTINGS_RESTORED', 'missing')}; left: {d1}, {d2}"
+            restored = vals.get("SETTINGS_RESTORED") == "1"
+            now = self.store.option_snapshot(FIXTURE_OPTIONS)
+            same = "fixture_options" in self.baseline and now == self.baseline["fixture_options"]
+            diff = [k for k in FIXTURE_OPTIONS if now.get(k) != self.baseline.get("fixture_options", {}).get(k)]
+            return ok1 and ok2 and restored and same, (f"removed {vals.get('REMOVED', 'missing')} orders, fixture reports settings restored {vals.get('SETTINGS_RESTORED', 'missing')}; "
+                                                       f"options {'equal to' if same else 'DIFFER from'} the snapshot{(' (' + ', '.join(diff) + ')') if diff else ''}; left: {d1}, {d2}")
 
         def diag_step():
             if "diag" not in self.baseline:
@@ -552,9 +586,11 @@ class Run:
             if "sessions" not in self.baseline:
                 return True, "no snapshot taken (no sign-in)"
             r = self.store.end_run_sessions(self.cfg.client_id, self.baseline["sessions"])
-            ok = r["wp_left"] == r["wp_baseline"] and r["mcp_left"] == r["mcp_baseline"]
-            return ok, (f"removed {r['wp_removed']} WordPress and {r['mcp_removed']} MCP sessions this run created; "
-                        f"left {r['wp_left']} WordPress (baseline {r['wp_baseline']}) and {r['mcp_left']} MCP (baseline {r['mcp_baseline']})")
+            after = self.store.sessions(self.cfg.client_id)  # reread: the identities left must be exactly the baseline's
+            base = self.baseline["sessions"]
+            ok = sorted(after["wp"]) == sorted(base["wp"]) and sorted(after["mcp"]) == sorted(base["mcp"])
+            return ok, (f"removed {r['wp_removed']} WordPress and {r['mcp_removed']} MCP sessions this run created; reread: "
+                        f"{len(after['wp'])} WordPress and {len(after['mcp'])} MCP sessions left, {'the same' if ok else 'NOT the same'} as the baseline ({len(base['wp'])}, {len(base['mcp'])})")
 
         for code, fn in (("fixture-removed", fixture_step), ("diagnostics-restored", diag_step), ("easy-ticks-restored", easy_step), ("sessions-ended", sessions_step)):
             try:
@@ -600,9 +636,9 @@ class Run:
                 L.append(f"- Note: {n}")
             L += ["", "| Line | Result | Evidence |", "|---|---|---|"]
             for ln in r["lines"]:
-                ev = "; ".join(f"\"{q[:140]}\"" for q in ln["quotes"][:3]) or ln["reason"]
+                ev = "; ".join(f"\"{ex(q, 140)}\"" for q in ln["quotes"][:3]) or ex(ln["reason"], 600)
                 if ln["quotes"] and ln["reason"]:
-                    ev += f" ({ln['reason'][:200]})"
+                    ev += f" ({ex(ln['reason'], 200)})"
                 L.append(f"| {ln['id']}: {ln['line']} | {ln['result'].upper()} | {ev.replace('|', '/').replace(chr(10), ' ')[:600]} |")
         L += ["", "## Cleanup", ""]
         L += [f"- {'PASS' if c['result'] == 'pass' else 'FAIL'} `{c['code']}`: {c['detail']}" for c in self.cleanup]
@@ -626,13 +662,13 @@ class Run:
                         self.results.append(self.run_session(s))
                     except Exception as e:  # noqa: BLE001 - a crashed session is a failed session, never a skipped one
                         tb = REDACTOR.text(traceback.format_exc())
-                        self.notes.append(f"{s.id} crashed: {type(e).__name__}: {REDACTOR.text(str(e))[:300]}")
+                        self.notes.append(f"{s.id} crashed: {type(e).__name__}: {ex(str(e), 300)}")
                         self.write(f"error-{s.id}.txt", tb)
                         say(f"   {s.id} crashed: {type(e).__name__} (traceback in error-{s.id}.txt, redacted)")
                         self.results.append({"id": s.id, "checklist": s.checklist, "provider": s.provider, "route": s.route, "lines": [
-                            {"id": "RUN", "line": "The session ran to the end.", "kind": "trace", "result": "fail", "quotes": [], "reason": f"{type(e).__name__}: {str(e)[:300]}"}]})
+                            {"id": "RUN", "line": "The session ran to the end.", "kind": "trace", "result": "fail", "quotes": [], "reason": f"{type(e).__name__}: {ex(str(e), 300)}"}]})
         except Exception as e:  # noqa: BLE001
-            self.notes.append(f"preflight crashed: {type(e).__name__}: {REDACTOR.text(str(e))[:300]}")
+            self.notes.append(f"preflight crashed: {type(e).__name__}: {ex(str(e), 300)}")
             self.write("error-preflight.txt", REDACTOR.text(traceback.format_exc()))
             pre = False
         finally:

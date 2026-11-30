@@ -30,7 +30,7 @@ class Redactor:
         """Register a credential value (ignored when short enough to collide with ordinary text)."""
         if value and len(value) >= 8:
             self._secrets.add(value)
-            # A secret can also travel percent-encoded (a cookie) or base64-wrapped (Basic auth).
+            # A secret can also travel percent-encoded (a cookie's "|" separators).
             self._secrets.add(value.replace("|", "%7C"))
 
     def register_env(self, environ=None) -> None:
@@ -65,6 +65,12 @@ class Redactor:
 
 
 REDACTOR = Redactor()
+
+
+def ex(text, n: int, tail: bool = False) -> str:
+    """An excerpt of untrusted text: the whole text is redacted first, then cut (never the other way round)."""
+    t = REDACTOR.text(str(text or ""))
+    return t[-n:] if tail else t[:n]
 
 
 def say(msg: str) -> None:

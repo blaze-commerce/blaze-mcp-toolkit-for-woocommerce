@@ -43,6 +43,15 @@ class ProviderUnavailable(RuntimeError):
         self.partial = partial or []
 
 
+def _attach(e: BaseException, turn) -> BaseException:
+    """Keep the turn in progress (its tool calls, raw records and text so far) on any exception."""
+    try:
+        e.current_turn = turn  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - some exception types refuse attributes; the turn is then lost, not hidden
+        pass
+    return e
+
+
 @dataclass
 class ToolCall:
     name: str
@@ -93,8 +102,9 @@ class ClaudeMcp:
 
     route = "anthropic"
 
-    def __init__(self, model: str, mcp_url: str, token: str, system: str, max_tokens: int = 16000, effort: str = "medium"):
-        self.client = anthropic.Anthropic(max_retries=3, timeout=900)
+    def __init__(self, model: str, mcp_url: str, token: str, system: str, max_tokens: int = 16000, effort: str = "medium", retries: int = 0):
+        # retries=0 in a gate run: a failed request fails the session visibly, never retried behind it.
+        self.client = anthropic.Anthropic(max_retries=retries, timeout=900)
         self.model = model
         self.mcp_url = mcp_url
         self.token = token
@@ -124,11 +134,16 @@ class ClaudeMcp:
                 ) as stream:
                     msg = stream.get_final_message()
             except (anthropic.APIConnectionError, anthropic.APITimeoutError) as e:
-                raise ProviderUnavailable(f"Anthropic unreachable: {type(e).__name__}") from e
+                self._finish(turn, texts, before)
+                raise _attach(ProviderUnavailable(f"Anthropic unreachable: {type(e).__name__}"), turn) from e
             except anthropic.APIStatusError as e:
+                self._finish(turn, texts, before)
                 if e.status_code in RETRYABLE:
-                    raise ProviderUnavailable(f"Anthropic HTTP {e.status_code}") from e
-                raise
+                    raise _attach(ProviderUnavailable(f"Anthropic HTTP {e.status_code}"), turn) from e
+                raise _attach(e, turn)
+            except Exception as e:  # noqa: BLE001 - anything else still keeps the turn so far
+                self._finish(turn, texts, before)
+                raise _attach(e, turn)
             turn.raw.append(msg.model_dump(mode="json"))
             self.messages.append({"role": "assistant", "content": msg.content})
             for b in msg.content:
@@ -160,9 +175,13 @@ class ClaudeMcp:
                 turn.refusal = True
             if msg.stop_reason != "pause_turn":
                 break
+        self._finish(turn, texts, before)
+        return turn
+
+    @staticmethod
+    def _finish(turn: Turn, texts: list[str], before: list[str]) -> None:
         turn.answer = "\n\n".join(t for t in texts if t.strip())
         turn.preamble = "\n\n".join(t for t in before if t.strip())
-        return turn
 
 
 class OpenAIMcp:
@@ -170,8 +189,9 @@ class OpenAIMcp:
 
     route = "openai"
 
-    def __init__(self, model: str, mcp_url: str, token: str, system: str, max_tokens: int = 16000, effort: str = "medium"):
-        self.client = openai.OpenAI(max_retries=3, timeout=900)
+    def __init__(self, model: str, mcp_url: str, token: str, system: str, max_tokens: int = 16000, effort: str = "medium", retries: int = 0):
+        # retries=0 in a gate run: a failed request fails the session visibly, never retried behind it.
+        self.client = openai.OpenAI(max_retries=retries, timeout=900)
         self.model = model
         self.mcp_url = mcp_url
         self.token = token
@@ -201,11 +221,13 @@ class OpenAIMcp:
         try:
             r = self.client.responses.create(**kwargs)
         except (openai.APIConnectionError, openai.APITimeoutError) as e:
-            raise ProviderUnavailable(f"OpenAI unreachable: {type(e).__name__}") from e
+            raise _attach(ProviderUnavailable(f"OpenAI unreachable: {type(e).__name__}"), turn) from e
         except openai.APIStatusError as e:
             if e.status_code in RETRYABLE:
-                raise ProviderUnavailable(f"OpenAI HTTP {e.status_code}") from e
-            raise
+                raise _attach(ProviderUnavailable(f"OpenAI HTTP {e.status_code}"), turn) from e
+            raise _attach(e, turn)
+        except Exception as e:  # noqa: BLE001
+            raise _attach(e, turn)
         self.previous = r.id
         turn.raw.append(r.model_dump(mode="json"))
         texts: list[str] = []

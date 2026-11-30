@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
-from redact import REDACTOR
+from redact import REDACTOR, ex
 
 
 class OAuthError(RuntimeError):
@@ -248,17 +248,18 @@ def revoke(session: Session, client_id: str, timeout: float = 30) -> int | None:
 
 def _redirect_error(loc: str) -> str:
     q = parse_qs(urlparse(loc).query)
-    return f"{q.get('error', ['?'])[0]} {q.get('error_description', [''])[0]}".strip()
+    return ex(f"{q.get('error', ['?'])[0]} {q.get('error_description', [''])[0]}".strip(), 120)
 
 
 def _json_error(r: httpx.Response) -> str:
     try:
         d = r.json()
-        return f"{d.get('error')} {d.get('error_description', '')}".strip()
+        return ex(f"{d.get('error')} {d.get('error_description', '')}".strip(), 120)
     except ValueError:
         return _text_excerpt(r.text)
 
 
 def _text_excerpt(text: str, n: int = 80) -> str:
+    """Tags stripped, the whole text redacted, then cut."""
     t = re.sub(r"<[^>]+>", " ", text or "")
-    return REDACTOR.text(re.sub(r"\s+", " ", html.unescape(t)).strip()[:n])
+    return ex(re.sub(r"\s+", " ", html.unescape(t)).strip(), n)
