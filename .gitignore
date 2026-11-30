@@ -10,3 +10,6 @@
 
 # Matrix fixture window (written by tests/matrix/fixture.php)
 tests/matrix/.window
+
+# Python bytecode (tests/smoke)
+__pycache__/

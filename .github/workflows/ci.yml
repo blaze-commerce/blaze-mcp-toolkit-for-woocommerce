@@ -33,6 +33,19 @@ jobs:
       - name: Promotion tooling tests (offline)
         run: bash tests/release/test-promotion.sh
 
+  smoke-harness:
+    # The API smoke harness (tests/smoke): its offline self-test only. The smoke itself needs model
+    # keys and a test store, so it runs as a release gate, never here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r tests/smoke/requirements.txt
+      - name: Self-test (offline)
+        run: python tests/smoke/selftest.py
+
   build:
     runs-on: ubuntu-latest
     needs: php
