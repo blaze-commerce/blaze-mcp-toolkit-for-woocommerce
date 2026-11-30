@@ -91,3 +91,8 @@ if ( ! function_exists( 'wp_json_encode' ) ) {
 		return json_encode( $value, $flags, $depth );
 	}
 }
+if ( ! function_exists( '__' ) ) {
+	function __( string $text, string $domain = 'default' ): string {
+		return $text;
+	}
+}

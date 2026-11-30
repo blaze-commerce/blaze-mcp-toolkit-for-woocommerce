@@ -22,21 +22,6 @@ defined( 'ABSPATH' ) || exit;
 abstract class AbstractStoreAbility extends AbstractAbility {
 
 	/**
-	 * Input schema for tools that take no input (upstream's empty schema, plus an empty default
-	 * so a call with no arguments passes validation).
-	 *
-	 * @return array<string, mixed>
-	 */
-	protected static function empty_input_schema(): array {
-		return array(
-			'type'                 => 'object',
-			'properties'           => new \stdClass(),
-			'additionalProperties' => false,
-			'default'              => new \stdClass(),
-		);
-	}
-
-	/**
 	 * Output schema for tools upstream registers without one.
 	 *
 	 * @return array<string, mixed>
