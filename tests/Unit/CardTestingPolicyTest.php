@@ -339,7 +339,7 @@ final class CardTestingPolicyTest extends TestCase {
 	}
 
 	public function test_changelog_lists_the_shared_log_change_that_payment_health_makes(): void {
-		$entry = self::entries( self::readme_section( 'Changelog' ) )[ (string) self::readme_field( 'Stable tag' ) ] ?? '';
+		$entry = self::entries( self::readme_section( 'Changelog' ) )['1.3.0'] ?? '';
 		$this->assertStringContainsString( 'Payment health no longer reports a payment plugin\'s log as error-free, or gives all of its entries to one plugin, when the same log is also linked to another payment plugin', $entry, 'ruling Q2(b) is in the 1.3.0 changelog' );
 		$this->assertStringContainsString( 'both plugins\' log checks now read unknown, not checked, and say why', $entry );
 		$this->assertContains( 'shared_log_source', PaymentRules::REASONS, 'the changelog claim holds only while payment health has its shared-log reason' );
@@ -353,10 +353,19 @@ final class CardTestingPolicyTest extends TestCase {
 		}
 	}
 
-	public function test_current_upgrade_notice_says_to_refresh_tools_and_switch_the_new_tool_on(): void {
-		$notice = self::entries( self::readme_section( 'Upgrade Notice' ) )[ (string) self::readme_field( 'Stable tag' ) ] ?? '';
+	public function test_1_3_0_upgrade_notice_says_to_refresh_tools_and_switch_the_new_tool_on(): void {
+		$notice = self::entries( self::readme_section( 'Upgrade Notice' ) )['1.3.0'] ?? '';
 		$this->assertStringContainsString( 'card-testing check', $notice );
 		$this->assertStringContainsString( 'Easy MCP AI users: tick card testing under Easy MCP AI', $notice );
+		$this->assertStringContainsString( 'Refresh tools', $notice );
+	}
+
+	public function test_1_3_1_changelog_and_upgrade_notice_cover_the_server_log_reason(): void {
+		$entry  = self::entries( self::readme_section( 'Changelog' ) )['1.3.1'] ?? '';
+		$notice = self::entries( self::readme_section( 'Upgrade Notice' ) )['1.3.1'] ?? '';
+		$this->assertStringContainsString( 'web server\'s own log', $entry );
+		$this->assertStringContainsString( 'The status is unchanged', $entry );
+		// 1.3.1 changes store health's ability description, so ChatGPT needs its tools refreshed.
 		$this->assertStringContainsString( 'Refresh tools', $notice );
 	}
 
