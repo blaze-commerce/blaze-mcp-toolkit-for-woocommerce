@@ -24,6 +24,12 @@ final class LogSources {
 	/** Max WooCommerce fatal-errors files read for one window. */
 	public const MAX_WC_FILES = 7;
 
+	/** Start of the php_error_log reason when PHP logs to the web server's own log. */
+	public const SERVER_LOG_REASON = 'PHP error logging is on, but PHP sends errors to the web server\'s own log';
+
+	/** SAPIs where an empty error_log sends errors to the web server's log (not a terminal). */
+	private const SERVER_SAPIS = array( 'fpm-fcgi', 'cgi-fcgi', 'apache2handler', 'litespeed' );
+
 	/**
 	 * The three log sources as configured on this site.
 	 *
@@ -33,11 +39,27 @@ final class LogSources {
 	 * @return array<int,array{id:string,label:string,path:?string,readable:bool,reason:?string}>
 	 */
 	public static function sources(): array {
-		$debug = defined( 'WP_DEBUG_LOG' ) ? WP_DEBUG_LOG : null;
-		$ini   = ini_get( 'error_log' );
-		$wc    = defined( 'WC_LOG_DIR' ) ? WC_LOG_DIR : null;
-		$wp    = defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : '';
-		return self::resolve( $debug, is_string( $ini ) ? $ini : '', is_string( $wc ) ? $wc : null, $wp );
+		$debug      = defined( 'WP_DEBUG_LOG' ) ? WP_DEBUG_LOG : null;
+		$ini        = ini_get( 'error_log' );
+		$wc         = defined( 'WC_LOG_DIR' ) ? WC_LOG_DIR : null;
+		$wp         = defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : '';
+		return self::resolve( $debug, is_string( $ini ) ? $ini : '', is_string( $wc ) ? $wc : null, $wp, self::ini_on( ini_get( 'log_errors' ) ), defined( 'KINSTAMU_VERSION' ), PHP_SAPI );
+	}
+
+	/**
+	 * Whether an ini flag value is on, the way PHP reads it ("1", "On", "yes", "true", or any non-zero number).
+	 *
+	 * @param mixed $value ini_get() result.
+	 */
+	public static function ini_on( $value ): bool {
+		if ( ! is_string( $value ) ) {
+			return false;
+		}
+		$value = trim( $value );
+		if ( is_numeric( $value ) ) {
+			return 0 !== (int) $value;
+		}
+		return filter_var( $value, FILTER_VALIDATE_BOOLEAN );
 	}
 
 	/**
@@ -47,9 +69,12 @@ final class LogSources {
 	 * @param string      $ini_error_log ini_get( 'error_log' ).
 	 * @param string|null $wc_log_dir   WC_LOG_DIR, null when WooCommerce isn't loaded.
 	 * @param string      $content_dir  WP_CONTENT_DIR.
+	 * @param bool        $log_errors   ini log_errors. With an empty error_log under a web SAPI, PHP logs to the web server's own log.
+	 * @param bool        $on_kinsta    KINSTAMU_VERSION is defined (Kinsta's must-use plugin; also on DevKinsta), to say where that log may be.
+	 * @param string      $sapi         PHP_SAPI. Under CLI an empty error_log means the terminal, so the old reason stays.
 	 * @return array<int,array{id:string,label:string,path:?string,readable:bool,reason:?string}>
 	 */
-	public static function resolve( $wp_debug_log, string $ini_error_log, ?string $wc_log_dir, string $content_dir ): array {
+	public static function resolve( $wp_debug_log, string $ini_error_log, ?string $wc_log_dir, string $content_dir, bool $log_errors = false, bool $on_kinsta = false, string $sapi = 'cli' ): array {
 		if ( true === $wp_debug_log || 1 === $wp_debug_log || '1' === $wp_debug_log || ( is_string( $wp_debug_log ) && 'true' === strtolower( trim( $wp_debug_log ) ) ) ) {
 			$debug = self::check( rtrim( $content_dir, '/\\' ) . '/debug.log' );
 		} elseif ( is_string( $wp_debug_log ) ) {
@@ -64,9 +89,22 @@ final class LogSources {
 			$wc = self::newest_fatal( $wc_log_dir );
 		}
 
+		if ( '' === $ini_error_log && $log_errors && in_array( $sapi, self::SERVER_SAPIS, true ) ) {
+			// Logging is on, but not to a file PHP can open (Kinsta: PHP-FPM stderr to nginx's
+			// error.log, outside open_basedir). Still unreadable, so the status stays amber.
+			$php = self::unavailable(
+				self::SERVER_LOG_REASON . ', not a file this plugin can open. '
+				. ( $on_kinsta
+					? 'If this site is on Kinsta, that is error.log in MyKinsta under Logs, which whoever manages the hosting can check.'
+					: 'Ask the host or developer where to see that log.' )
+			);
+		} else {
+			$php = self::check( $ini_error_log );
+		}
+
 		return array(
 			self::entry( 'wp_debug', 'WordPress debug.log', $debug ),
-			self::entry( 'php_error_log', 'PHP error_log', self::check( $ini_error_log ) ),
+			self::entry( 'php_error_log', 'PHP error_log', $php ),
 			self::entry( 'wc_fatal', 'WooCommerce fatal errors', $wc ),
 		);
 	}
