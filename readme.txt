@@ -4,7 +4,7 @@ Tags: woocommerce, mcp, ai, analytics, store health
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.3.0
+Stable tag: 1.3.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -225,6 +225,9 @@ Ask the AI just that, or "Am I being card-tested?" or "Why are there so many fai
 
 == Changelog ==
 
+= 1.3.1 =
+* Store health: on hosts where PHP sends its errors to the web server's own log (Kinsta, for example), the PHP errors section now says error logging is on but the plugin can't read that log, so the host can check it there. It no longer reads as logging being switched off, or suggests turning on WP_DEBUG_LOG. The status is unchanged: with no log it can read, PHP errors stay amber.
+
 = 1.3.0 =
 * New card-testing check: answers "Is someone running card-testing attacks against my checkout?". It compares the failed orders created in the last 1 to 168 hours (48 by default) with the store's own earlier orders from the last 28 days, for each payment method and the store as a whole, and says likely, possible, no sign or unknown, how many failed orders were involved, when, and whether they were still being created in the last 15 minutes. Its signs are an hour with far more failed orders than usual, the share of that hour's accepted and failed orders that failed, whether they came from a few recorded networks, and whether far more than usual had no recorded marketing source.
 * It reads saved orders, the payment plugin's logs (Stripe, as context for a possible payment fault) and the checkout settings it can see. It lists five ways an order can be paid (the checkout page, the Store API checkout, paying an existing order through the Store API or the order payment page, and saving a payment method) with whether a protection setting is configured, not configured or unknown. It never claims a protection works.
@@ -262,6 +265,9 @@ Ask the AI just that, or "Am I being card-tested?" or "Why are there so many fai
 * Bundles the commerce-abilities package from WooCommerce for Claude by Automattic (https://github.com/woocommerce/woocommerce-claude, GPL-3.0-or-later), version 0.4.5, commit cdab921aab8d07ef813121ff78b3558af28f39fa, unmodified. It provides the wc-analytics tools and the store knowledge tools.
 
 == Upgrade Notice ==
+
+= 1.3.1 =
+Store health no longer says PHP error logging is off on hosts that send PHP errors to the web server's own log, such as Kinsta. ChatGPT users: in Settings, open Plugins, then this store's app, and choose Refresh tools.
 
 = 1.3.0 =
 Adds a read-only card-testing check, run after payment health by the weekly, revenue drop and failed order workflows. Easy MCP AI users: tick card testing under Easy MCP AI › Tools › Abilities. ChatGPT users: in Settings, open Plugins, then this store's app, and choose Refresh tools.
