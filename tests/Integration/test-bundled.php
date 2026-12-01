@@ -599,10 +599,17 @@ if ( ! $wcfc_constant && ! $wcfc_plugin ) {
 	// for 15 minutes, so orders from the sync grace are checked again soon (review M5). A window
 	// that ended before the grace keeps the 6-hour cache.
 	blzmcp_it_sync_analytics();
-	$ttl_of = static function ( array $input ): int {
-		$hash = AnalyticsGuard::cache_key( AnalyticsGuard::windows( $input ), AnalyticsGuard::date_basis() );
+	$ttl_of_windows = static function ( array $windows ): int {
+		$hash = AnalyticsGuard::cache_key( $windows, AnalyticsGuard::date_basis() );
 		$map  = get_transient( AnalyticsGuard::GAP_TRANSIENT );
 		return is_array( $map ) && isset( $map[ $hash ]['expires'] ) ? (int) $map[ $hash ]['expires'] - time() : -1;
+	};
+	$ttl_of = static function ( array $input ) use ( $ttl_of_windows ): int {
+		return $ttl_of_windows( AnalyticsGuard::windows( $input ) );
+	};
+	// Same test as the guard's: a window ends inside the 1-hour sync grace when its end is under an hour ago.
+	$ends_in_grace = static function ( array $windows ): bool {
+		return max( array_map( 'intval', array_column( $windows, 'to' ) ) ) > time() - HOUR_IN_SECONDS;
 	};
 	foreach ( array( 'today', 'last_7_days' ) as $recent_period ) {
 		AnalyticsGuard::clear_cache();
@@ -614,13 +621,62 @@ if ( ! $wcfc_constant && ! $wcfc_plugin ) {
 		$ttl = $ttl_of( $recent_input );
 		blzmcp_it_assert( $ttl > 0 && $ttl <= 15 * MINUTE_IN_SECONDS, "{$recent_period}: 'none' cached for at most 15 minutes ({$ttl} s)" );
 	}
+	// last_month keeps the 6-hour cache, except in the first hour of a month (site time), when it
+	// ended inside the sync grace and the 15-minute cache is right (issue #24). The expectation
+	// follows the window, so this holds at any time of day and in any site timezone.
 	AnalyticsGuard::clear_cache();
-	$past_input = array(
+	$past_input   = array(
 		'period'  => 'last_month',
 		'compare' => false,
 	);
-	blzmcp_it_equals( null, AnalyticsGuard::sync_gap( AnalyticsGuard::windows( $past_input ) ), 'last_month: no gap' );
-	blzmcp_it_assert( $ttl_of( $past_input ) > 5 * HOUR_IN_SECONDS, "last_month: 'none' cached for 6 hours" );
+	$past_windows = AnalyticsGuard::windows( $past_input );
+	$grace_before = $ends_in_grace( $past_windows );
+	blzmcp_it_equals( null, AnalyticsGuard::sync_gap( $past_windows ), 'last_month: no gap' );
+	$grace_after = $ends_in_grace( $past_windows );
+	$ttl         = $ttl_of_windows( $past_windows );
+	$short_ttl   = $ttl > 0 && $ttl <= 15 * MINUTE_IN_SECONDS;
+	$long_ttl    = $ttl > 5 * HOUR_IN_SECONDS;
+	if ( $grace_before && $grace_after ) {
+		blzmcp_it_assert( $short_ttl, "last_month, ended inside the sync grace: 'none' cached for at most 15 minutes ({$ttl} s)" );
+	} elseif ( ! $grace_before && ! $grace_after ) {
+		blzmcp_it_assert( $long_ttl, "last_month: 'none' cached for 6 hours ({$ttl} s)" );
+	} else {
+		// The grace ran out during the call, so either cache is right.
+		blzmcp_it_assert( $short_ttl || $long_ttl, "last_month, grace ran out during the call: 'none' cached for 15 minutes or 6 hours ({$ttl} s)" );
+	}
+
+	// Month start, both branches pinned whatever the time now: a month-long window seen 30 minutes
+	// after it ended (inside the grace, as last_month is at 00:30 on the 1st) and 90 minutes after
+	// (past the grace, as at 01:30). Fixed windows, so no clock or timezone is needed.
+	$now          = time();
+	$month_start  = array(
+		'00:30 on the 1st' => array(
+			'end'   => $now - 30 * MINUTE_IN_SECONDS,
+			'short' => true,
+		),
+		'01:30 on the 1st' => array(
+			'end'   => $now - 90 * MINUTE_IN_SECONDS,
+			'short' => false,
+		),
+	);
+	foreach ( $month_start as $when => $case ) {
+		AnalyticsGuard::clear_cache();
+		$windows = array(
+			array(
+				'key'  => 'blzmcp-it-month-start-' . ( $case['short'] ? 'in-grace' : 'past-grace' ),
+				'from' => $case['end'] - 30 * DAY_IN_SECONDS,
+				'to'   => $case['end'],
+			),
+		);
+		blzmcp_it_equals( $case['short'], $ends_in_grace( $windows ), "month start, {$when}: the window " . ( $case['short'] ? 'ended inside' : 'ended before' ) . ' the sync grace' );
+		blzmcp_it_equals( null, AnalyticsGuard::sync_gap( $windows ), "month start, {$when}: no gap" );
+		$ttl = $ttl_of_windows( $windows );
+		if ( $case['short'] ) {
+			blzmcp_it_assert( $ttl > 0 && $ttl <= 15 * MINUTE_IN_SECONDS, "month start, {$when}: 'none' cached for at most 15 minutes ({$ttl} s)" );
+		} else {
+			blzmcp_it_assert( $ttl > 5 * HOUR_IN_SECONDS, "month start, {$when}: 'none' cached for 6 hours ({$ttl} s)" );
+		}
+	}
 	AnalyticsGuard::clear_cache();
 
 	// Resolver fallback: unknown period resolves to the package default (last 30 days).
