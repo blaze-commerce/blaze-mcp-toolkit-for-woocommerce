@@ -102,6 +102,72 @@ final class LogSourcesTest extends TestCase {
 		$this->assertNotNull( $s['reason'] );
 	}
 
+	/**
+	 * Managed hosts such as Kinsta leave error_log empty with log_errors on, so PHP-FPM sends
+	 * errors to the web server's own log, which open_basedir keeps out of PHP's reach. The source
+	 * stays unreadable (amber), but the reason must not read as "logging is off".
+	 */
+	public function test_empty_error_log_with_log_errors_on_says_server_log(): void {
+		$dir = $this->tmp_dir();
+
+		foreach ( array( 'fpm-fcgi', 'cgi-fcgi', 'apache2handler', 'litespeed' ) as $sapi ) {
+			$s = $this->by_id( LogSources::resolve( null, '', null, $dir, true, false, $sapi ), 'php_error_log' );
+			$this->assertFalse( $s['readable'], $sapi );
+			$this->assertNull( $s['path'], $sapi );
+			$this->assertStringStartsWith( LogSources::SERVER_LOG_REASON, (string) $s['reason'], $sapi );
+			$this->assertStringNotContainsString( 'Kinsta', (string) $s['reason'], $sapi );
+			$this->assertStringNotContainsString( 'recorded', (string) $s['reason'], $sapi );
+		}
+
+		$kinsta = $this->by_id( LogSources::resolve( null, '', null, $dir, true, true, 'fpm-fcgi' ), 'php_error_log' );
+		$this->assertFalse( $kinsta['readable'] );
+		$this->assertStringStartsWith( LogSources::SERVER_LOG_REASON, (string) $kinsta['reason'] );
+		$this->assertStringContainsString( 'If this site is on Kinsta', (string) $kinsta['reason'] );
+	}
+
+	public function test_server_log_reason_only_when_it_is_true(): void {
+		$dir = $this->tmp_dir();
+		// CLI (wp-cli, STDIO transport): an empty error_log means the terminal, not a server log.
+		$cli = $this->by_id( LogSources::resolve( null, '', null, $dir, true, true, 'cli' ), 'php_error_log' );
+		$this->assertSame( 'No log path is configured', $cli['reason'] );
+		// Defaults (old four-argument callers) keep the old reason.
+		$old = $this->by_id( LogSources::resolve( null, '', null, $dir ), 'php_error_log' );
+		$this->assertSame( 'No log path is configured', $old['reason'] );
+		// Logging off.
+		$off = $this->by_id( LogSources::resolve( null, '', null, $dir, false, true, 'fpm-fcgi' ), 'php_error_log' );
+		$this->assertSame( 'No log path is configured', $off['reason'] );
+		// Whitespace-only error_log is a relative file name to PHP, not the server log.
+		$ws = $this->by_id( LogSources::resolve( null, '   ', null, $dir, true, true, 'fpm-fcgi' ), 'php_error_log' );
+		$this->assertStringStartsNotWith( LogSources::SERVER_LOG_REASON, (string) $ws['reason'] );
+		// A configured path keeps the existing checks.
+		$missing = $this->by_id( LogSources::resolve( null, '/nonexistent/y.log', null, $dir, true, true, 'fpm-fcgi' ), 'php_error_log' );
+		$this->assertSame( 'Log file does not exist', $missing['reason'] );
+		$set = $this->by_id( LogSources::resolve( null, $this->tmp_file( "x\n" ), null, $dir, true, true, 'fpm-fcgi' ), 'php_error_log' );
+		$this->assertTrue( $set['readable'] );
+	}
+
+	public function test_ini_on_matches_php(): void {
+		foreach ( array( '1', 'On', 'on', 'yes', 'true', '2', ' 1 ' ) as $v ) {
+			$this->assertTrue( LogSources::ini_on( $v ), var_export( $v, true ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export
+		}
+		foreach ( array( '', '0', 'Off', 'off', 'no', 'false', false, null ) as $v ) {
+			$this->assertFalse( LogSources::ini_on( $v ), var_export( $v, true ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export
+		}
+	}
+
+	public function test_sources_under_cli_keeps_old_reason(): void {
+		$old_log_errors = (string) ini_get( 'log_errors' );
+		ini_set( 'error_log', '' ); // phpcs:ignore WordPress.PHP.IniSet.Risky
+		ini_set( 'log_errors', '1' ); // phpcs:ignore WordPress.PHP.IniSet.log_errors_Disallowed
+		try {
+			$s = $this->by_id( LogSources::sources(), 'php_error_log' );
+			$this->assertFalse( $s['readable'] );
+			$this->assertSame( 'No log path is configured', $s['reason'] );
+		} finally {
+			ini_set( 'log_errors', $old_log_errors ); // phpcs:ignore WordPress.PHP.IniSet.log_errors_Disallowed
+		}
+	}
+
 	public function test_resolve_handles_all_inputs_without_throwing(): void {
 		$good = $this->tmp_file( "x\n" );
 		$dir  = $this->tmp_dir();

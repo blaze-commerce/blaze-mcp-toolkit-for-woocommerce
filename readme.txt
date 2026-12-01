@@ -192,7 +192,7 @@ This plugin steps aside for the tools the two share. While WooCommerce for Claud
 
 = My host doesn't give me an error log. Will store health still work? =
 
-Yes. The PHP errors section shows amber and says no error log is available, rather than showing green, and the background jobs and updates sections work as normal. Turning on WP_DEBUG_LOG, or asking your host where PHP errors are written, gives it something to read.
+Yes. The PHP errors section shows amber and says no error log is available, rather than showing green, and the background jobs and updates sections work as normal. On hosts where PHP sends errors to the web server's own log (Kinsta, for example), it says that error logging is on but the plugin can't read that log, so the host can check it there. Asking your host for a PHP error log file the site can read, or turning on WP_DEBUG_LOG on staging, gives it something to read.
 
 = Does it work with HPOS? =
 
